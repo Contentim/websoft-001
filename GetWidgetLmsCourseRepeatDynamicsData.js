@@ -25,6 +25,43 @@ function GetWidgetLmsCourseRepeatDynamicsData(object_items, start_date, finish_d
 		return oRes;
 	}
 
+	// === ВСПОМОГАТЕЛЬНАЯ ФУНКЦИЯ ДЛЯ ПОДСЧЕТА ПОВТОРОВ ===
+	// Повторное прохождение — когда один сотрудник проходит один курс более одного раза
+	function CountRepeats(arrLearnings)
+	{
+		if (!arrLearnings || ArrayCount(arrLearnings) == 0) return 0;
+		
+		// Создаем мапу: ключ "collaborator_id|course_id" -> количество прохождений
+		var oStats = {};
+		for (var i = 0; i < ArrayCount(arrLearnings); i++)
+		{
+			var elem = arrLearnings[i];
+			// Пропускаем удаленные записи
+			if (elem.is_deleted && elem.is_deleted.Value) continue;
+			// Пропускаем незавершенные записи
+			if (!elem.status || elem.status.Value !== 'completed') continue;
+			
+			var collaborator_id = elem.collaborator_id ? elem.collaborator_id.Value : null;
+			var course_id = elem.course_id ? elem.course_id.Value : null;
+			
+			if (!collaborator_id || !course_id) continue;
+			
+			var key = collaborator_id + "|" + course_id;
+			
+			if (!oStats[key]) oStats[key] = 0;
+			oStats[key]++;
+		}
+		
+		// Считаем повторы: если прохождений > 1, добавляем (кол-во - 1)
+		var iRepeats = 0;
+		for (var k in oStats)
+		{
+			if (oStats[k] > 1)
+				iRepeats += (oStats[k] - 1);
+		}
+		return iRepeats;
+	}
+	
 	try
 	{
 		// === ФОРМИРОВАНИЕ МАССИВА УСЛОВИЙ ФИЛЬТРАЦИИ ===
@@ -46,6 +83,10 @@ function GetWidgetLmsCourseRepeatDynamicsData(object_items, start_date, finish_d
 		if(oCollaborators.condition != "")
 			arrConds.push(oCollaborators.condition);
 
+		// === ДОБАВЛЕНИЕ УСЛОВИЙ ПО СТАТУСУ И УДАЛЕНИЮ ===
+		arrConds.push("This.is_deleted.Value = false");
+		arrConds.push("This.status.Value = 'completed'");
+
 		// === ФОРМИРОВАНИЕ УСЛОВИЙ ПО ДАТЕ ===
 		var oDateConds = get_date_conds(start_date, finish_date, "last_usage_date");
 // oRes.data.data_cond = oDateConds
@@ -60,14 +101,8 @@ function GetWidgetLmsCourseRepeatDynamicsData(object_items, start_date, finish_d
 		var arrCurrPeriodLearnings = tools.xquery(sReqLearn);
 		
 		// === РАСЧЁТ МЕТРИК ТЕКУЩЕГО ПЕРИОДА ===
-		// iCurrCount - общее количество записей, iCurSolidCount - уникальные курсы
-		// Разница = количество повторных прохождений
-		var iCurrCount = ArrayCount(arrCurrPeriodLearnings);
-		var iCurSolidCount = ArrayCount(ArraySelectDistinct(arrCurrPeriodLearnings, "This.course_id.Value"));
-		if(iCurrCount > 0)
-		{
-			oRes.data.total.current = iCurrCount - iCurSolidCount;
-		}
+		// Используем функцию CountRepeats для корректного подсчета повторов
+		oRes.data.total.current = CountRepeats(arrCurrPeriodLearnings);
 
 		// === ОБРАБОТКА ПРЕДЫДУЩЕГО ПЕРИОДА (ЕСЛИ ЕСТЬ) ===
 		var bHasPrevious = (ArrayOptFirstElem(oDateConds.previous)!= undefined);
@@ -81,26 +116,21 @@ function GetWidgetLmsCourseRepeatDynamicsData(object_items, start_date, finish_d
 // oRes.data.prev_cond = sConds
 			sReqLearn = "for $elem in learnings" + sConds + " return $elem";
 			arrPreviousPeriodLearnings = tools.xquery(sReqLearn);
-			iCurrCount = ArrayCount(arrPreviousPeriodLearnings);
-			iCurSolidCount = ArrayCount(ArraySelectDistinct(arrPreviousPeriodLearnings, "This.course_id.Value"));
-			if(iCurrCount > 0)
-			{
-				oRes.data.total.previous = iCurrCount - iCurSolidCount;
+			
+			// === РАСЧЁТ МЕТРИК ПРЕДЫДУЩЕГО ПЕРИОДА ===
+			oRes.data.total.previous = CountRepeats(arrPreviousPeriodLearnings);
 
-				// === РАСЧЁТ РАЗНИЦЫ МЕЖДУ ПЕРИОДАМИ ===
-				if(oRes.data.total.HasProperty("current"))
-				{
-					iDiff = oRes.data.total.current - oRes.data.total.previous;
-					oRes.data.difference = {
-						value: Math.abs(iDiff),
-						trend: (iDiff > 0 ? "up" : (iDiff < 0 ? "down" : "none"))
-					};
-					if(oRes.data.total.previous != 0 ) 
-						oRes.data.difference.percents = 100.0 * Real(Math.abs(iDiff))/Real(oRes.data.total.previous);
-				}
+			// === РАСЧЁТ РАЗНИЦЫ МЕЖДУ ПЕРИОДАМИ ===
+			if(oRes.data.total.HasProperty("current") && oRes.data.total.HasProperty("previous"))
+			{
+				iDiff = oRes.data.total.current - oRes.data.total.previous;
+				oRes.data.difference = {
+					value: Math.abs(iDiff),
+					trend: (iDiff > 0 ? "up" : (iDiff < 0 ? "down" : "none"))
+				};
+				if(oRes.data.total.previous != 0 ) 
+					oRes.data.difference.percents = 100.0 * Real(Math.abs(iDiff))/Real(oRes.data.total.previous);
 			}
-			else
-				bHasPrevious = false;
 		}
 		
 		// === РАННИЙ ВЫХОД, ЕСЛИ НЕТ ДАННЫХ ПО ТЕКУЩЕМУ ПЕРИОДУ ===
@@ -120,25 +150,19 @@ function GetWidgetLmsCourseRepeatDynamicsData(object_items, start_date, finish_d
 // oRes.data.array = arrResLearning;
 
 		// === ПОСТРОЧНЫЙ РАСЧЁТ МЕТРИК ДЛЯ КАЖДОЙ ВРЕМЕННОЙ ГРУППЫ ===
-		var arrGrupLearning, arrGrupLearningPass, iDiffValue;
+		var arrGrupLearning, iDiffValue;
 		for(oGroup in arrGroups)
 		{
 			// --- Расчёт для текущего периода в группе ---
 			arrGrupLearning = ArraySelect(arrResLearning, "This.group_id == oGroup.group_id");
-			iCurrCount = ArrayCount(arrGrupLearning);
-			iCurSolidCount = ArrayCount(ArraySelectDistinct(arrGrupLearning, "This.course_id"));
-			if(iCurrCount > 0)
-			{
-				oGroup.current.value = iCurrCount - iCurSolidCount;
-			}
+			oGroup.current.value = CountRepeats(arrGrupLearning);
 			
 			// --- Расчёт для предыдущего периода в группе ---
 			arrGrupLearning = ArraySelect(arrPrevResLearning, "This.group_id == oGroup.previous_group_id");
-			iCurrCount = ArrayCount(arrGrupLearning);
-			iCurSolidCount = ArrayCount(ArraySelectDistinct(arrGrupLearning, "This.course_id"));
-			if(iCurrCount > 0)
+			var iPreviousValue = CountRepeats(arrGrupLearning);
+			if(iPreviousValue > 0 || arrGrupLearning.length > 0)
 			{
-				oGroup.previous.value = iCurrCount - iCurSolidCount;
+				oGroup.previous.value = iPreviousValue;
 				
 				// --- Расчёт дельты и тренда внутри группы ---
 				iDiff = oGroup.current.value - oGroup.previous.value;
